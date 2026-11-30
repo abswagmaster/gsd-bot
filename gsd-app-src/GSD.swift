@@ -78,7 +78,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// Report which build this Mac is running so sync bugs can be diagnosed:
     ///   curl .../clients.json  →  {"abswag": {...}, "rohitrajuladevi": {...}}
     private func reportBuildBeacon() {
-        let buildStamp = "2026-11-09"
+        let buildStamp = gsdBuildStamp
+        checkMinBuild()
         guard let url = URL(string: "\(FirebaseDB.baseURL)/clients/\(NSUserName()).json") else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "PUT"
@@ -89,6 +90,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         ]
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
         URLSession.shared.dataTask(with: req).resume()
+    }
+
+    private func checkMinBuild() {
+        guard let url = URL(string: "\(FirebaseDB.baseURL)/minBuild.json") else { return }
+        URLSession.shared.dataTask(with: url) { data, _, _ in
+            guard let data = data,
+                  let minBuild = try? JSONDecoder().decode(String.self, from: data),
+                  gsdBuildStamp < minBuild else { return }
+            DispatchQueue.main.async {
+                gsdBuildOutdated = true
+                NSApp.activate(ignoringOtherApps: true)
+                let alert = NSAlert()
+                alert.messageText = "GSD needs an update"
+                alert.informativeText = "This version is out of date, so it's read-only to protect everyone's lists. Ask Ayush for the latest version."
+                alert.addButton(withTitle: "OK")
+                alert.runModal()
+            }
+        }.resume()
     }
 
     @objc func togglePopover() {
@@ -220,6 +239,14 @@ struct LaunchAtLogin {
 /// (e.g. always-auto-checkbox in the Weekly goals notebook). NoteStore keeps it in sync.
 var gsdCurrentNotebook: String = "Daily"
 
+/// This app's build. Bump on every release that changes sync/merge behavior.
+let gsdBuildStamp = "2026-11-30"
+
+/// True when Firebase's `minBuild` is newer than this build. An outdated build
+/// must never write: it may not understand the current data (e.g. a new person)
+/// and would corrupt the shared list. It stays read-only until updated.
+var gsdBuildOutdated = false
+
 enum FirebaseDB {
     static let baseURL = "https://get-shit-done-ea870-default-rtdb.firebaseio.com"
 
@@ -257,6 +284,7 @@ enum FirebaseDB {
 
     /// PUT notebooks/{notebook}/{date}/content.json with the full note markdown.
     static func write(notebook: String, dateKey: String, content: String) {
+        if gsdBuildOutdated { return }
         let nb = escapePath(notebook)
         guard let url = URL(string: "\(baseURL)/notebooks/\(nb)/\(dateKey)/content.json") else { return }
         var req = URLRequest(url: url)
@@ -651,7 +679,7 @@ class NoteStore: ObservableObject {
         // for this view has landed, and never when connectivity has gone stale
         // (sleep/wake, network drop): stale pushes erase the other person's
         // edits. The poll refreshes lastFetchOK every ~2s while healthy.
-        guard didInitialFetch, Date().timeIntervalSince(lastFetchOK) < 10 else { return }
+        guard !gsdBuildOutdated, didInitialFetch, Date().timeIntervalSince(lastFetchOK) < 10 else { return }
         let dateKey = Self.fileFormatter.string(from: keyDate(for: currentDate))
         FirebaseDB.write(notebook: currentNotebook, dateKey: dateKey, content: text)
     }
@@ -725,7 +753,7 @@ class NoteStore: ObservableObject {
                     // carry-forward from yesterday gets skipped.
                     let todayKey = Self.fileFormatter.string(from: Self.logicalToday())
                     let isDailyToday = notebook == "Daily" && dateKey == todayKey
-                    if !self.didInitialFetch, !isDailyToday,
+                    if !self.didInitialFetch, !isDailyToday, !gsdBuildOutdated,
                        !self.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         FirebaseDB.write(notebook: notebook, dateKey: dateKey, content: self.text)
                         self.lastSavedText = self.text
@@ -919,7 +947,7 @@ class NoteStore: ObservableObject {
         // Only the Daily notebook carries tasks between files. Weekly goals is
         // one file per week now — it persists all week and a new week simply
         // starts a fresh file (with the Ayush:/Rohit: template) automatically.
-        guard currentNotebook == "Daily" else { return }
+        guard currentNotebook == "Daily", !gsdBuildOutdated else { return }
         // Never run before the first fetch has synced today's remote state —
         // otherwise we'd merge from stale local files and push over the other
         // person's newer edits.
@@ -2051,34 +2079,76 @@ func mergeWeeklyNotes(_ mine: String, _ theirs: String) -> String {
     return output
 }
 
-/// Parse an Ayush/Rohit note into section -> list of task lines.
+/// Parse a Daily note into "Person/Section" -> list of task lines.
+/// ANY "## Name" header starts a new person — names are never hardcoded here.
+/// (An older build only knew fixed names; it read "## Eleanora" as "still
+/// Rohit", so her tasks overwrote his and her section vanished.)
 private func _gsdParseSections(_ text: String) -> [String: [String]] {
+    _gsdParseSectionsOrdered(text).sections
+}
+
+private func _gsdParseSectionsOrdered(_ text: String) -> (sections: [String: [String]], order: [String]) {
     var result: [String: [String]] = [:]
+    var order: [String] = []
     var person = ""
     var key = ""
+    func open(_ k: String) {
+        // Never wipe a section we've already seen (duplicate headers append).
+        if result[k] == nil { result[k] = []; order.append(k) }
+        key = k
+    }
     for line in text.components(separatedBy: "\n") {
         let t = line.trimmingCharacters(in: .whitespaces)
-        if t == "## Ayush" { person = "Ayush"; key = ""; continue }
-        if t == "## Rohit" { person = "Rohit"; key = ""; continue }
-        if t == "## Eleanora" { person = "Eleanora"; key = ""; continue }
-        if t == "### No Sleep" { key = person + "/No Sleep"; result[key] = []; continue }
-        if t == "### Best Effort" { key = person + "/Best Effort"; result[key] = []; continue }
-        if t == "#### Weekly goal" { key = person + "/Weekly goal"; result[key] = []; continue }
-        if t.hasPrefix("## ") || t.hasPrefix("### ") || t.hasPrefix("#### ") {
-            key = ""; continue
+        if t.hasPrefix("#### ") {
+            key = ""
+            if t == "#### Weekly goal", !person.isEmpty { open(person + "/Weekly goal") }
+            continue
+        }
+        if t.hasPrefix("### ") {
+            key = ""
+            guard !person.isEmpty else { continue }
+            let sub = String(t.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+            if sub == "No Sleep" || sub == "Best Effort" { open(person + "/" + sub) }
+            continue
+        }
+        if t.hasPrefix("## ") {
+            person = String(t.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+            key = ""
+            continue
         }
         if !key.isEmpty { result[key, default: []].append(line) }
     }
-    return result
+    return (result, order)
+}
+
+/// Section keys to write, in display order: the standard people first, then
+/// anyone else found in the given notes (so an unknown person is preserved,
+/// never dropped or merged into someone else).
+private func _gsdKeyOrder(_ orders: [[String]]) -> [String] {
+    var out = _gsdSectionOrder
+    for order in orders {
+        for k in order where !out.contains(k) {
+            let person = k.components(separatedBy: "/")[0]
+            // Keep a person's sections together.
+            if let lastIdx = out.lastIndex(where: { $0.hasPrefix(person + "/") }) {
+                out.insert(k, at: lastIdx + 1)
+            } else {
+                out.append(k)
+            }
+        }
+    }
+    return out
 }
 
 /// Serialize section -> raw lines back into an Ayush/Rohit note.
 private func _gsdSerialize(_ sections: [String: [String]]) -> String {
     var output = ""
-    for key in _gsdSectionOrder {
+    var lastPerson = ""
+    let keys = _gsdKeyOrder([Array(sections.keys).sorted()])
+    for key in keys {
         let parts = key.components(separatedBy: "/")
         let person = parts[0], sub = parts[1]
-        if sub == "No Sleep" { output += "## \(person)\n\n" }
+        if person != lastPerson { output += "## \(person)\n\n"; lastPerson = person }
         let headerMark = sub == "Weekly goal" ? "#### " : "### "
         output += "\(headerMark)\(sub)\n"
         for line in sections[key] ?? [] { output += line + "\n" }
@@ -2109,13 +2179,14 @@ private func _gsdIsChecked(_ line: String) -> Bool {
 /// Merge two versions of an Ayush/Rohit note. Union of all tasks per section —
 /// nothing is lost. A task checked in either version stays checked.
 func mergeNotes(_ mine: String, _ theirs: String) -> String {
-    let mineSecs = _gsdParseSections(mine)
-    let theirSecs = _gsdParseSections(theirs)
+    let (mineSecs, mineOrder) = _gsdParseSectionsOrdered(mine)
+    let (theirSecs, theirOrder) = _gsdParseSectionsOrdered(theirs)
     var output = ""
-    for key in _gsdSectionOrder {
+    var lastPerson = ""
+    for key in _gsdKeyOrder([mineOrder, theirOrder]) {
         let parts = key.components(separatedBy: "/")
         let person = parts[0], sub = parts[1]
-        if sub == "No Sleep" { output += "## \(person)\n\n" }
+        if person != lastPerson { output += "## \(person)\n\n"; lastPerson = person }
         let headerMark = sub == "Weekly goal" ? "#### " : "### "
         output += "\(headerMark)\(sub)\n"
 
