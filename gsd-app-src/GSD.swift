@@ -13,7 +13,9 @@ final class PopoverState: ObservableObject {
 
 // MARK: - App Entry Point
 
+#if !GSD_TEST
 @main
+#endif
 struct GSD {
     static func main() {
         let app = NSApplication.shared
@@ -31,6 +33,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var popover: NSPopover!
     var eventMonitor: Any?
     var hotKeyManager = HotKeyManager()
+    /// Created at launch so syncing doesn't wait for the first click.
+    private lazy var store = NoteStore()
     private var cancellables = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -47,7 +51,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         popover.contentSize = NSSize(width: 400, height: 500)
         popover.behavior = .transient
         popover.contentViewController = NSHostingController(
-            rootView: NoteView()
+            rootView: NoteView(store: store)
         )
 
         eventMonitor = NSEvent.addGlobalMonitorForEvents(
@@ -72,42 +76,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self?.togglePopover()
         }
 
-        reportBuildBeacon()
-    }
-
-    /// Report which build this Mac is running so sync bugs can be diagnosed:
-    ///   curl .../clients.json  →  {"abswag": {...}, "rohitrajuladevi": {...}}
-    private func reportBuildBeacon() {
-        let buildStamp = gsdBuildStamp
-        checkMinBuild()
-        guard let url = URL(string: "\(FirebaseDB.baseURL)/clients/\(NSUserName()).json") else { return }
-        var req = URLRequest(url: url)
-        req.httpMethod = "PUT"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let payload: [String: String] = [
-            "build": buildStamp,
-            "launched": ISO8601DateFormatter().string(from: Date()),
-        ]
-        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
-        URLSession.shared.dataTask(with: req).resume()
-    }
-
-    private func checkMinBuild() {
-        guard let url = URL(string: "\(FirebaseDB.baseURL)/minBuild.json") else { return }
-        URLSession.shared.dataTask(with: url) { data, _, _ in
-            guard let data = data,
-                  let minBuild = try? JSONDecoder().decode(String.self, from: data),
-                  gsdBuildStamp < minBuild else { return }
-            DispatchQueue.main.async {
-                gsdBuildOutdated = true
-                NSApp.activate(ignoringOtherApps: true)
-                let alert = NSAlert()
-                alert.messageText = "GSD needs an update"
-                alert.informativeText = "This version is out of date, so it's read-only to protect everyone's lists. Ask Ayush for the latest version."
-                alert.addButton(withTitle: "OK")
-                alert.runModal()
-            }
-        }.resume()
     }
 
     @objc func togglePopover() {
@@ -224,163 +192,15 @@ struct LaunchAtLogin {
     }
 }
 
-// MARK: - Firebase Realtime Database (sync backend)
-//
-// Data model:
-//   notes/
-//     {YYYY-MM-DD}/
-//       ayush: "<markdown of Ayush's sections>"
-//       rohit: "<markdown of Rohit's sections>"
-//
-// Each Mac knows whether it is Ayush or Rohit (stored in UserDefaults).
-// On save, only the current user's own field is written — no conflicts.
-
-/// Globally readable current notebook so MarkdownNSTextView can switch behavior
-/// (e.g. always-auto-checkbox in the Weekly goals notebook). NoteStore keeps it in sync.
-var gsdCurrentNotebook: String = "Daily"
-
-/// This app's build. Bump on every release that changes sync/merge behavior.
-let gsdBuildStamp = "2026-11-30"
+/// This app's build. Bump on every release that changes sync behavior.
+let gsdBuildStamp = "2026-12-22"
 
 /// True when Firebase's `minBuild` is newer than this build. An outdated build
-/// must never write: it may not understand the current data (e.g. a new person)
-/// and would corrupt the shared list. It stays read-only until updated.
+/// may not understand the current data, so it stops uploading until updated.
 var gsdBuildOutdated = false
 
-enum FirebaseDB {
-    static let baseURL = "https://get-shit-done-ea870-default-rtdb.firebaseio.com"
-
-    /// Firebase path keys can't contain certain characters; sanitize, then
-    /// percent-encode anything else (spaces etc) so the URL is always valid.
-    private static func escapePath(_ raw: String) -> String {
-        let bad: Set<Character> = [".", "#", "$", "[", "]", "/"]
-        let cleaned = String(raw.map { bad.contains($0) ? "_" : $0 })
-        return cleaned.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cleaned
-    }
-
-    /// GET notebooks/{notebook}/{date}/content.json → (content, success).
-    /// success=true with content=nil means the server confirmed there is no
-    /// note for that date (as opposed to a network error, where success=false).
-    static func fetch(notebook: String, dateKey: String, completion: @escaping (String?, Bool) -> Void) {
-        let nb = escapePath(notebook)
-        guard let url = URL(string: "\(baseURL)/notebooks/\(nb)/\(dateKey)/content.json") else {
-            completion(nil, false); return
-        }
-        URLSession.shared.dataTask(with: url) { data, response, _ in
-            guard let data = data,
-                  let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                completion(nil, false); return
-            }
-            if String(data: data, encoding: .utf8) == "null" {
-                completion(nil, true); return
-            }
-            if let s = try? JSONDecoder().decode(String.self, from: data) {
-                completion(s, true)
-            } else {
-                completion(nil, false)
-            }
-        }.resume()
-    }
-
-    /// PUT notebooks/{notebook}/{date}/content.json with the full note markdown.
-    static func write(notebook: String, dateKey: String, content: String) {
-        if gsdBuildOutdated { return }
-        let nb = escapePath(notebook)
-        guard let url = URL(string: "\(baseURL)/notebooks/\(nb)/\(dateKey)/content.json") else { return }
-        var req = URLRequest(url: url)
-        req.httpMethod = "PUT"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONEncoder().encode(content)
-        URLSession.shared.dataTask(with: req).resume()
-    }
-
-    // MARK: Simple shared flags
-
-    /// GET a boolean flag node. completion(isSet, requestSucceeded).
-    static func getFlag(_ path: String, completion: @escaping (Bool, Bool) -> Void) {
-        guard let url = URL(string: "\(baseURL)/\(path).json") else { completion(false, false); return }
-        URLSession.shared.dataTask(with: url) { data, response, _ in
-            guard let data = data,
-                  let http = response as? HTTPURLResponse, http.statusCode == 200,
-                  let s = String(data: data, encoding: .utf8) else {
-                completion(false, false); return
-            }
-            completion(s == "true", true)
-        }.resume()
-    }
-
-    static func setFlag(_ path: String) {
-        guard let url = URL(string: "\(baseURL)/\(path).json") else { return }
-        var req = URLRequest(url: url)
-        req.httpMethod = "PUT"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = "true".data(using: .utf8)
-        URLSession.shared.dataTask(with: req).resume()
-    }
-
-    // MARK: Notebook list (shared across both Macs)
-
-    private static func keysOfNode(_ data: Data?) -> [String] {
-        guard let data = data, data.count > 0 else { return [] }
-        if let s = String(data: data, encoding: .utf8), s == "null" { return [] }
-        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            return Array(obj.keys).sorted()
-        }
-        return []
-    }
-
-    /// GET the live notebook list AND the deleted-tombstone list.
-    static func fetchNotebookList(completion: @escaping ([String], Set<String>) -> Void) {
-        guard let liveURL = URL(string: "\(baseURL)/notebookList.json"),
-              let deadURL = URL(string: "\(baseURL)/deletedNotebooks.json") else {
-            completion([], []); return
-        }
-        URLSession.shared.dataTask(with: liveURL) { liveData, _, _ in
-            let live = keysOfNode(liveData)
-            URLSession.shared.dataTask(with: deadURL) { deadData, _, _ in
-                completion(live, Set(keysOfNode(deadData)))
-            }.resume()
-        }.resume()
-    }
-
-    /// Register a notebook name so the other Mac will see it on next fetch.
-    /// Also clears any old tombstone so a re-created name comes back to life.
-    static func registerNotebook(_ name: String) {
-        let nb = escapePath(name)
-        if let url = URL(string: "\(baseURL)/notebookList/\(nb).json") {
-            var req = URLRequest(url: url)
-            req.httpMethod = "PUT"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = "true".data(using: .utf8)
-            URLSession.shared.dataTask(with: req).resume()
-        }
-        if let url = URL(string: "\(baseURL)/deletedNotebooks/\(nb).json") {
-            var req = URLRequest(url: url)
-            req.httpMethod = "DELETE"
-            URLSession.shared.dataTask(with: req).resume()
-        }
-    }
-
-    /// Remove a notebook: drop it from the list, delete its content, and leave
-    /// a tombstone so the OTHER Mac deletes its local copy instead of
-    /// re-registering it (which is what used to resurrect deleted notebooks).
-    static func unregisterNotebook(_ name: String) {
-        let nb = escapePath(name)
-        for path in ["notebookList/\(nb).json", "notebooks/\(nb).json"] {
-            guard let url = URL(string: "\(baseURL)/\(path)") else { continue }
-            var req = URLRequest(url: url)
-            req.httpMethod = "DELETE"
-            URLSession.shared.dataTask(with: req).resume()
-        }
-        if let url = URL(string: "\(baseURL)/deletedNotebooks/\(nb).json") {
-            var req = URLRequest(url: url)
-            req.httpMethod = "PUT"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = "true".data(using: .utf8)
-            URLSession.shared.dataTask(with: req).resume()
-        }
-    }
-}
+/// Current notebook, for editor behavior that differs in Weekly goals.
+var gsdCurrentNotebook: String = "Daily"
 
 // MARK: - Note Storage
 
@@ -391,27 +211,42 @@ class NoteStore: ObservableObject {
     @Published var notebooks: [String] = []
     @Published var currentNotebook: String = "Daily"
 
+    /// Shown in the footer when something needs attention.
+    @Published var syncMessage: String = ""
+
     private let baseDir: URL
     private var saveTask: DispatchWorkItem?
-    private var fileWatcher: DispatchSourceFileSystemObject?
-    private var lastSavedText: String = ""
-    private var isReloadingFromDisk = false
     private var lastEditTime = Date.distantPast
+    private var pollTimer: Timer?
+    private var doc: NoteDoc!
+    /// Notes navigated away from that still have edits to send.
+    private var leaving: [NoteDoc] = []
+    private var failedPolls = 0
 
-    // MARK: - Firebase sync state
-    private var firebasePollTimer: Timer?
+    /// Replaceable clock so day changes can be tested.
+    static var now: () -> Date = { Date() }
 
     static let fileFormatter: DateFormatter = {
         let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd"
         return f
     }()
 
-    static let calendar = Calendar.current
+    /// Fixed so every Mac agrees on file names and that weeks start on Sunday,
+    /// whatever its region settings.
+    static let calendar: Calendar = {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = .autoupdatingCurrent
+        c.firstWeekday = 1
+        c.minimumDaysInFirstWeek = 1
+        return c
+    }()
 
-    init() {
+    init(baseDir: URL? = nil) {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        baseDir = home.appendingPathComponent(".gsd")
+        self.baseDir = baseDir ?? home.appendingPathComponent(".gsd")
+        let baseDir = self.baseDir
         let fm = FileManager.default
 
         // Migrate from ~/.dailynote/ to ~/.gsd/
@@ -438,31 +273,31 @@ class NoteStore: ObservableObject {
         }
         gsdCurrentNotebook = currentNotebook
 
-        // Open on the logical "today" (day boundary is 4 AM, not midnight)
+        // The day changes at 4 AM, not midnight.
         currentDate = Self.logicalToday()
+        lastToday = todayKey
+        open()
 
-        // Carry unchecked tasks forward into today's file if 4 AM has passed
-        performCarryForwardIfNeeded()
-
-        // Load today's note, applying carry-forward template if empty
-        let loaded = loadFile(for: currentDate)
-        if loaded.isEmpty {
-            text = generateCarryForward(for: currentDate)
-            // Deliberately NOT saved/pushed here — the first Firebase fetch
-            // decides whether remote content replaces this or we seed remote.
-        } else {
-            text = loaded
+        for (book, key) in NoteDoc.unsent(root: baseDir)
+        where book != doc.notebook || key != doc.dateKey {
+            let d = NoteDoc(notebook: book, dateKey: key, blank: Self.template(for: book), root: baseDir)
+            leaving.append(d)
         }
-        lastSavedText = text
 
         scanExistingNotes()
-        startWatchingCurrentFile()
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.save() }
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.tick()
+        }
+        tick()
     }
 
     /// The logical "today" — the calendar day, but the boundary is 4 AM.
     /// Before 4 AM, the previous day is still considered current.
     static func logicalToday() -> Date {
-        let now = Date()
+        let now = Self.now()
         let hour = calendar.component(.hour, from: now)
         if hour < 4 {
             return calendar.date(byAdding: .day, value: -1, to: now) ?? now
@@ -493,109 +328,113 @@ class NoteStore: ObservableObject {
         }.sorted()
     }
 
-    func switchNotebook(to name: String) {
-        save()
-        currentNotebook = name
-        gsdCurrentNotebook = name
-        saveLastNotebook(name)
-
-        let loaded = loadFile(for: currentDate)
-        if loaded.isEmpty {
-            text = generateCarryForward(for: currentDate)
-            // Deliberately NOT saved/pushed here — the first Firebase fetch
-            // decides whether remote content replaces this or we seed remote.
-        } else {
-            text = loaded
-        }
-        lastSavedText = text
-
-        scanExistingNotes()
-        startWatchingCurrentFile()
+    /// Show the note for `currentNotebook` / `currentDate`.
+    private func open() {
+        let d = NoteDoc(notebook: currentNotebook, dateKey: key(for: currentDate),
+                        blank: Self.template(for: currentNotebook), root: baseDir)
+        d.canReplaceText = { !(MarkdownNSTextView.active?.hasMarkedText() ?? false) }
+        d.onChange = { [weak self] new in self?.text = new }
+        d.onReply = { [weak self] online in self?.noteReply(online) }
+        doc = d
+        text = d.text
     }
 
-    func createNotebook(name: String) {
+    /// Store the open note and keep sending its edits in the background.
+    private func close() {
+        save()
+        doc.onChange = nil
+        doc.onReply = nil
+        doc.canReplaceText = { true }
+        if doc.hasUnsentEdits { leaving.append(doc) }
+    }
+
+    private func reopen(notebook: String, date: Date) {
+        // Coming back to a note that is still sending: pick up its saved copy.
+        let k = Self.fileFormatter.string(from: Self.keyDate(for: date, in: notebook))
+        for d in leaving where d.notebook == notebook && d.dateKey == k { d.saveToDisk(); d.discard() }
+        leaving.removeAll { $0.notebook == notebook && $0.dateKey == k }
+        currentNotebook = notebook
+        gsdCurrentNotebook = notebook
+        currentDate = date
+        open()
+        doc.sync()
+    }
+
+    func switchNotebook(to name: String) {
+        close()
+        saveLastNotebook(name)
+        reopen(notebook: name, date: currentDate)
+        scanExistingNotes()
+    }
+
+    func createNotebook(name rawName: String) {
+        // Same characters everywhere: the name is a folder and a Firebase key.
+        let name = FirebaseDB.cleanKey(rawName)
         let dir = baseDir.appendingPathComponent(name)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        // Marker keeps the directory non-empty for any FS / iCloud tidy-up.
-        let marker = dir.appendingPathComponent(".gsd-keep")
-        try? Data("gsd".utf8).write(to: marker)
-        // Register in Firebase so the other Mac will see this notebook.
+        recentlyDeleted.remove(name)
+        recentlyCreated[name] = Self.now()
         FirebaseDB.registerNotebook(name)
         notebooks = scanNotebooks()
         switchNotebook(to: name)
     }
 
-    /// Notebooks we just deleted — the Firebase poll could otherwise re-create
-    /// them from a stale fetch before our DELETE propagates.
+    // The list on the server lags a moment behind changes made here.
     private var recentlyDeleted: Set<String> = []
+    private var recentlyCreated: [String: Date] = [:]
 
     func deleteNotebook(name: String) {
         guard name != "Daily" else { return }
+        recentlyCreated[name] = nil
         recentlyDeleted.insert(name)
-        let dir = baseDir.appendingPathComponent(name)
-        try? FileManager.default.removeItem(at: dir)
+        removeLocalNotebook(name)
         FirebaseDB.unregisterNotebook(name)
-        notebooks = scanNotebooks()
-        if currentNotebook == name {
-            switchNotebook(to: "Daily")
-        }
-        // Retry a few times to defeat any race with a still-in-flight create/register
-        // request (URLSession tasks aren't guaranteed to complete in order).
-        for delay in [1.0, 3.0, 6.0] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                FirebaseDB.unregisterNotebook(name)
-            }
-        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
             self?.recentlyDeleted.remove(name)
         }
     }
 
-    /// Pull the remote notebook list from Firebase and reconcile with local
-    /// directories: any remote notebook we don't have locally gets a stub dir
-    /// so it shows up in the picker.
-    func syncNotebookListFromFirebase() {
-        FirebaseDB.fetchNotebookList { [weak self] remoteList, tombstones in
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                let fm = FileManager.default
-                var changed = false
+    /// Drop our copy without saving the open note, which would upload it again.
+    private func removeLocalNotebook(_ name: String) {
+        for d in leaving where d.notebook == name { d.discard() }
+        leaving.removeAll { $0.notebook == name }
+        if doc.notebook == name {
+            saveTask?.cancel()
+            saveTask = nil
+            doc.discard()
+        }
+        try? FileManager.default.removeItem(at: baseDir.appendingPathComponent(name))
+        try? FileManager.default.removeItem(at: baseDir.appendingPathComponent(".sync/\(name)"))
+        notebooks = scanNotebooks()
+        if currentNotebook == name {
+            saveLastNotebook("Daily")
+            reopen(notebook: "Daily", date: currentDate)
+            scanExistingNotes()
+        }
+    }
 
-                // Tombstoned notebooks: delete our local copy too, so this Mac
-                // never re-registers a notebook the other Mac deleted.
-                for name in tombstones where name != "Daily" {
-                    let dir = self.baseDir.appendingPathComponent(name)
-                    if fm.fileExists(atPath: dir.path) {
-                        try? fm.removeItem(at: dir)
-                        changed = true
-                        if self.currentNotebook == name {
-                            self.switchNotebook(to: "Daily")
-                        }
-                    }
-                }
-
-                for name in remoteList where name != "Daily" {
-                    if self.recentlyDeleted.contains(name) { continue }
-                    if tombstones.contains(name) { continue }
-                    let dir = self.baseDir.appendingPathComponent(name)
-                    if !fm.fileExists(atPath: dir.path) {
-                        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-                        try? Data("gsd".utf8).write(to: dir.appendingPathComponent(".gsd-keep"))
-                        changed = true
-                    }
-                }
-                let local = self.scanNotebooks()
-                let remoteSet = Set(remoteList)
-                for name in local where
-                    name != "Daily" && !remoteSet.contains(name)
-                    && !self.recentlyDeleted.contains(name) && !tombstones.contains(name)
-                {
-                    FirebaseDB.registerNotebook(name)
-                }
-                if changed {
-                    self.notebooks = self.scanNotebooks()
+    /// Make the notebook folders here match the shared list.
+    private func syncNotebookList() {
+        FirebaseDB.fetchNotebookList { [weak self] live, deleted in
+            guard let self else { return }
+            let fm = FileManager.default
+            let recent = Set(self.recentlyCreated.filter { Self.now().timeIntervalSince($0.value) < 30 }.keys)
+            let gone = deleted.subtracting(live).subtracting(recent)
+            for name in gone where name != "Daily" && self.notebooks.contains(name) {
+                self.removeLocalNotebook(name)
+            }
+            for name in live where !self.recentlyDeleted.contains(name) {
+                let dir = self.baseDir.appendingPathComponent(name)
+                if !fm.fileExists(atPath: dir.path) {
+                    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
                 }
             }
+            let local = self.scanNotebooks()
+            for name in local where name != "Daily" && !live.contains(name)
+                && !gone.contains(name) && !recent.contains(name) && !self.recentlyDeleted.contains(name) {
+                FirebaseDB.registerNotebook(name)
+            }
+            if local != self.notebooks { self.notebooks = local }
         }
     }
 
@@ -618,7 +457,7 @@ class NoteStore: ObservableObject {
     }
 
     var isToday: Bool {
-        Self.calendar.isDateInToday(currentDate)
+        key(for: currentDate) == key(for: Self.logicalToday())
     }
 
     var currentFilePath: URL {
@@ -637,20 +476,23 @@ class NoteStore: ObservableObject {
     var isWeeklyNotebook: Bool { currentNotebook == "Weekly goals" }
 
     /// The Sunday that starts the week containing `date`.
-    func weekStart(for date: Date) -> Date {
-        let comps = Self.calendar.dateComponents([.yearForWeekOfYear, .weekOfYear], from: date)
-        return Self.calendar.date(from: comps) ?? date
+    func weekStart(for date: Date) -> Date { Self.keyDate(for: date, in: "Weekly goals") }
+
+    private static func keyDate(for date: Date, in notebook: String) -> Date {
+        guard notebook == "Weekly goals" else { return date }
+        let comps = calendar.dateComponents([.yearForWeekOfYear, .weekOfYear], from: date)
+        return calendar.date(from: comps) ?? date
     }
 
-    /// The date used for file names / Firebase keys — normalized to the
-    /// week's start for the Weekly goals notebook.
-    private func keyDate(for date: Date) -> Date {
-        isWeeklyNotebook ? weekStart(for: date) : date
+    /// The date used in file names and Firebase keys.
+    private func key(for date: Date) -> String {
+        Self.fileFormatter.string(from: Self.keyDate(for: date, in: currentNotebook))
     }
+
+    private var todayKey: String { Self.fileFormatter.string(from: Self.logicalToday()) }
 
     private func filePath(for date: Date) -> URL {
-        let name = Self.fileFormatter.string(from: keyDate(for: date))
-        return storageDir.appendingPathComponent("\(name).md")
+        storageDir.appendingPathComponent("\(key(for: date)).md")
     }
 
     func loadFile(for date: Date) -> String {
@@ -659,140 +501,87 @@ class NoteStore: ObservableObject {
     }
 
     func save() {
-        let path = filePath(for: currentDate)
-        let dc = Self.calendar.dateComponents([.year, .month, .day], from: currentDate)
-
-        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            text = generateCarryForward(for: currentDate)
+        saveTask?.cancel()
+        saveTask = nil
+        doc.edit(text)
+        doc.saveToDisk()
+        if text != doc.blank {
+            datesWithNotes.insert(Self.calendar.dateComponents([.year, .month, .day], from: currentDate))
         }
-        // Don't write empty files — iCloud cleans them up and the notebook
-        // ends up looking like it disappeared. Just leave any existing file alone.
-        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return
-        }
-        lastSavedText = text
+    }
 
-        try? text.write(to: path, atomically: true, encoding: .utf8)
-        datesWithNotes.insert(dc)
-
-        // Push the whole doc to Firebase — but NEVER before the first fetch
-        // for this view has landed, and never when connectivity has gone stale
-        // (sleep/wake, network drop): stale pushes erase the other person's
-        // edits. The poll refreshes lastFetchOK every ~2s while healthy.
-        guard !gsdBuildOutdated, didInitialFetch, Date().timeIntervalSince(lastFetchOK) < 10 else { return }
-        let dateKey = Self.fileFormatter.string(from: keyDate(for: currentDate))
-        FirebaseDB.write(notebook: currentNotebook, dateKey: dateKey, content: text)
+    /// The user changed the text.
+    func edited(_ new: String) {
+        guard new != text else { return }
+        text = new
+        scheduleSave()
     }
 
     func scheduleSave() {
-        lastEditTime = Date()
+        lastEditTime = Self.now()
+        doc.edit(text)
         saveTask?.cancel()
         let task = DispatchWorkItem { [weak self] in
             self?.save()
-            self?.saveTask = nil
+            self?.doc.sync()
         }
         saveTask = task
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: task)
     }
 
-    // MARK: - Firebase live sync (replaces file watching)
+    // MARK: - Sync loop
 
-    /// True once we've heard back from Firebase for the currently-viewed note.
-    /// Nothing (carry-forward, seeding) is allowed to PUSH until this is set —
-    /// pushing before the first fetch is what used to overwrite the other
-    /// person's edits whenever the app opened with stale local files.
-    private var didInitialFetch = false
-    /// Time of the last successful Firebase round-trip for the current view.
-    /// save() refuses to push when this is stale (e.g. right after waking from
-    /// sleep), so hours-old text can't overwrite the other person's edits.
-    private var lastFetchOK = Date.distantPast
+    private var ticks = 0
+    private var lastToday = ""
 
-    /// Start polling Firebase for changes to the current date.
-    func startWatchingCurrentFile() {
-        stopWatchingCurrentFile()
-        didInitialFetch = false
-        lastFetchOK = .distantPast
-        // Immediate fetch + notebook list sync
-        fetchFromFirebaseAndUpdate()
-        syncNotebookListFromFirebase()
-        // Then every 2s while we're viewing this date
-        firebasePollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            self?.fetchFromFirebaseAndUpdate()
-            self?.performCarryForwardIfNeeded()
-            self?.syncNotebookListFromFirebase()
-        }
+    private func tick() {
+        followToday()
+        doc.sync()
+        leaving.removeAll { !$0.hasUnsentEdits }
+        leaving.forEach { $0.sync() }
+        carryForwardIfNeeded()
+        syncNotebookList()
+        if ticks % 300 == 0 { checkIn() }
+        ticks += 1
     }
 
-    func stopWatchingCurrentFile() {
-        firebasePollTimer?.invalidate()
-        firebasePollTimer = nil
+    /// If today's page is open when the day changes, move to the new day.
+    /// Waits for a pause so the page never changes under someone typing.
+    private func followToday() {
+        let today = todayKey
+        guard today != lastToday else { return }
+        let wasToday = currentDateKey == lastToday
+        if wasToday, Self.now().timeIntervalSince(lastEditTime) < 30 { return }
+        lastToday = today
+        if wasToday { navigateTo(date: Self.logicalToday()) }
     }
 
-    /// Pull latest from Firebase. Remote is the source of truth: if the server
-    /// has content, it replaces what we loaded from disk. Only when the server
-    /// confirms it has NOTHING for this date do we seed it with our local text.
-    /// Always runs (even mid-typing) so connectivity freshness stays current;
-    /// the callback refuses to touch `text` while the user is editing.
-    private func fetchFromFirebaseAndUpdate() {
-        let dateKey = Self.fileFormatter.string(from: keyDate(for: currentDate))
-        let notebook = currentNotebook
-        FirebaseDB.fetch(notebook: notebook, dateKey: dateKey) { [weak self] remote, ok in
-            DispatchQueue.main.async {
-                guard let self = self, ok else { return }
-                // Skip if the user switched notebooks/dates during the round-trip
-                guard self.currentNotebook == notebook,
-                      Self.fileFormatter.string(from: self.keyDate(for: self.currentDate)) == dateKey
-                else { return }
-                self.lastFetchOK = Date()
+    private var currentDateKey: String { Self.fileFormatter.string(from: currentDate) }
 
-                guard let remote = remote else {
-                    // Server confirmed: nothing stored for this date.
-                    // Daily-today is NEVER seeded here — carry-forward is the
-                    // only thing allowed to create today, otherwise the seeded
-                    // template makes the day look "already started" and the
-                    // carry-forward from yesterday gets skipped.
-                    let todayKey = Self.fileFormatter.string(from: Self.logicalToday())
-                    let isDailyToday = notebook == "Daily" && dateKey == todayKey
-                    if !self.didInitialFetch, !isDailyToday, !gsdBuildOutdated,
-                       !self.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        FirebaseDB.write(notebook: notebook, dateKey: dateKey, content: self.text)
-                        self.lastSavedText = self.text
-                    }
-                    self.didInitialFetch = true
-                    return
-                }
+    private func noteReply(_ online: Bool) {
+        failedPolls = online ? 0 : failedPolls + 1
+        let message = gsdBuildOutdated ? "Update needed. Changes aren't syncing."
+            : failedPolls >= 3 ? "Offline. Changes are saved here and will sync."
+            : ""
+        if message != syncMessage { syncMessage = message }
+    }
 
-                self.didInitialFetch = true
-                if self.saveTask != nil { return }
-                if Date().timeIntervalSince(self.lastEditTime) < 2.0 { return }
-                if remote == self.text { return }
-                if remote == self.lastSavedText { return }
-
-                self.isReloadingFromDisk = true
-                self.text = remote
-                self.lastSavedText = remote
-                try? remote.write(to: self.currentFilePath, atomically: true, encoding: .utf8)
-                self.isReloadingFromDisk = false
-            }
+    /// Report this Mac's build, and stop uploading if it is too old.
+    private func checkIn() {
+        FirebaseDB.send("PUT", ["clients", NSUserName()], body: [
+            "build": gsdBuildStamp, "seen": ISO8601DateFormatter().string(from: Date()),
+        ])
+        FirebaseDB.send("GET", ["minBuild"]) { r in
+            guard let minBuild = r.json as? String else { return }
+            gsdBuildOutdated = gsdBuildStamp < minBuild
         }
     }
 
     // MARK: - Navigation
 
     func navigateTo(date: Date) {
-        save()
-        currentDate = date
-
-        let loaded = loadFile(for: date)
-        if loaded.isEmpty {
-            text = generateCarryForward(for: date)
-            // Deliberately NOT saved/pushed here — the first Firebase fetch
-            // decides whether remote content replaces this or we seed remote.
-        } else {
-            text = loaded
-        }
-        lastSavedText = text
-        startWatchingCurrentFile()
+        close()
+        reopen(notebook: currentNotebook, date: date)
     }
 
     func goToPreviousDay() {
@@ -810,12 +599,12 @@ class NoteStore: ObservableObject {
     }
 
     func goToToday() {
-        performCarryForwardIfNeeded()
         navigateTo(date: Self.logicalToday())
     }
 
     func refreshIfNeeded() {
-        if isToday { return }
+        followToday()
+        doc.sync()
     }
 
     func scanExistingNotes() {
@@ -843,68 +632,10 @@ class NoteStore: ObservableObject {
         datesWithNotes.contains(dateComponents)
     }
 
-    // MARK: - Carry-forward template
+    // MARK: - Templates and carry-over
 
-    /// Finds the most recent previous note (up to 30 days back).
-    private func mostRecentPreviousNote(before date: Date) -> String? {
-        for offset in 1...30 {
-            guard let prevDate = Self.calendar.date(byAdding: .day, value: -offset, to: date) else {
-                continue
-            }
-            let content = loadFile(for: prevDate)
-            if !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return content
-            }
-        }
-        return nil
-    }
-
-    /// Extracts tasks from the "## Today" section if it exists, otherwise from the whole note.
-    private func extractTasks(from text: String) -> (checked: [String], unchecked: [String]) {
-        let lines = text.components(separatedBy: "\n")
-
-        // Find "## Today" section bounds
-        var sectionStart: Int? = nil
-        var sectionEnd: Int? = nil
-
-        for (i, line) in lines.enumerated() {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed == "## Today" {
-                sectionStart = i + 1
-            } else if sectionStart != nil && sectionEnd == nil && trimmed.hasPrefix("## ") {
-                sectionEnd = i
-            }
-        }
-
-        let searchLines: ArraySlice<String>
-        if let start = sectionStart {
-            searchLines = lines[start..<(sectionEnd ?? lines.count)]
-        } else {
-            searchLines = lines[0..<lines.count]
-        }
-
-        var checked: [String] = []
-        var unchecked: [String] = []
-
-        for line in searchLines {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("- [x] ") || trimmed.hasPrefix("- [X] ") {
-                checked.append(String(trimmed.dropFirst(6)))
-            } else if trimmed.hasPrefix("- [ ] ") {
-                let task = String(trimmed.dropFirst(6))
-                if !task.trimmingCharacters(in: .whitespaces).isEmpty {
-                    unchecked.append(task)
-                }
-            }
-        }
-
-        return (checked, unchecked)
-    }
-
-    /// Blank Ayush/Rohit template used for any new day's file.
-    /// The Python sync daemon handles 4 AM carry-forward of unchecked tasks.
-    func generateCarryForward(for date: Date) -> String {
-        switch currentNotebook {
+    static func template(for notebook: String) -> String {
+        switch notebook {
         case "Daily":
             return """
             ## Ayush
@@ -940,136 +671,62 @@ class NoteStore: ObservableObject {
         }
     }
 
-    /// At/after 4 AM each day, carry every unchecked task from the most recent
-    /// previous day into today's file. Runs once per logical day (tracked in
-    /// UserDefaults). Safe to call repeatedly.
-    func performCarryForwardIfNeeded() {
-        // Only the Daily notebook carries tasks between files. Weekly goals is
-        // one file per week now — it persists all week and a new week simply
-        // starts a fresh file (with the Ayush:/Rohit: template) automatically.
-        guard currentNotebook == "Daily", !gsdBuildOutdated else { return }
-        // Never run before the first fetch has synced today's remote state —
-        // otherwise we'd merge from stale local files and push over the other
-        // person's newer edits.
-        guard didInitialFetch else { return }
-        let today = Self.logicalToday()
-        let todayKey = Self.fileFormatter.string(from: today)
-        let trackerKey = "lastCarryForward_\(currentNotebook)"
-        if UserDefaults.standard.string(forKey: trackerKey) == todayKey { return }
+    private var carriedKey = ""
+    private var carrying = false
 
-        // Carry-forward must run once per day GLOBALLY, not once per Mac.
-        // Without this, the second person to open GSD each day would merge
-        // THEIR stale yesterday-file into the already-groomed shared list —
-        // resurrecting deleted tasks and erasing the first person's edits.
-        // Never launch a second chain while one is running — the poll fires
-        // every 2s and an overlapping late chain could push a version without
-        // the user's just-typed edits.
-        guard !carryForwardInFlight else { return }
-        FirebaseDB.getFlag("carryDone/\(todayKey)") { [weak self] alreadyDone, ok in
-            DispatchQueue.main.async {
-                guard let self = self, ok, self.currentNotebook == "Daily" else { return }
-                if alreadyDone {
-                    UserDefaults.standard.set(todayKey, forKey: trackerKey)
-                    return
-                }
-                guard UserDefaults.standard.string(forKey: trackerKey) != todayKey else { return }
-                guard !self.carryForwardInFlight else { return }
-                self.carryForwardInFlight = true
-                self.runDailyCarryForward(today: today, todayKey: todayKey, trackerKey: trackerKey)
+    /// At 4 AM, add everyone's unfinished tasks to the new day. Anything already
+    /// planned on that day is kept. The first Mac to do it marks the day as
+    /// done; if two try at once the server refuses the second upload.
+    private func carryForwardIfNeeded() {
+        let today = todayKey
+        guard carriedKey != today, !carrying, !gsdBuildOutdated else { return }
+        carrying = true
+        FirebaseDB.send("GET", ["carryDone"]) { [weak self] r in
+            guard let self else { return }
+            guard r.ok else { self.carrying = false; return }
+            let done = (r.json as? [String: Any]) ?? [:]
+            if done[today] != nil {
+                self.carriedKey = today
+                self.carrying = false
+                return
             }
+            self.carry(into: today, done: Set(done.keys))
         }
     }
 
-    private var carryForwardInFlight = false
-
-    /// Builds today from REMOTE data only. Local files on a Mac that hasn't
-    /// been opened in days are stale — carrying forward from them resurrects
-    /// tasks the other person already finished and erases their edits.
-    private func runDailyCarryForward(today: Date, todayKey: String, trackerKey: String) {
-        // 1. What does the server have for today?
-        FirebaseDB.fetch(notebook: "Daily", dateKey: todayKey) { [weak self] remoteToday, ok in
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                guard ok, self.currentNotebook == "Daily" else {
-                    self.carryForwardInFlight = false
-                    return
-                }
-
-                // Day already has real tasks (not just a template) → someone
-                // already started it. Adopt it, mark done, never rewrite.
-                if let remoteToday = remoteToday, _gsdHasTasks(remoteToday) {
-                    self.carryForwardInFlight = false
-                    FirebaseDB.setFlag("carryDone/\(todayKey)")
-                    UserDefaults.standard.set(todayKey, forKey: trackerKey)
-                    try? remoteToday.write(to: self.filePath(for: today), atomically: true, encoding: .utf8)
-                    if Self.calendar.isDate(self.currentDate, inSameDayAs: today),
-                       self.saveTask == nil,
-                       Date().timeIntervalSince(self.lastEditTime) >= 2.0 {
-                        self.text = remoteToday
-                        self.lastSavedText = remoteToday
-                    }
-                    return
-                }
-
-                // 2. Fetch the most recent previous day FROM THE SERVER.
-                self.fetchMostRecentRemoteDay(before: today, back: 1) { prevText, walkOK in
-                    defer { self.carryForwardInFlight = false }
-                    guard walkOK, self.currentNotebook == "Daily" else { return }
-
-                    var todayText = remoteToday ?? self.generateCarryForward(for: today)
-                    if todayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        todayText = self.generateCarryForward(for: today)
-                    }
-                    if let prevText = prevText {
-                        let prevSecs = _gsdParseSections(prevText)
-                        var carry: [String: [String]] = [:]
-                        for (k, lines) in prevSecs {
-                            carry[k] = lines.filter {
-                                if _gsdTaskText($0) != nil, !_gsdIsChecked($0) { return true }
-                                return false
-                            }
-                        }
-                        todayText = mergeNotes(todayText, _gsdSerialize(carry))
-                    }
-
-                    try? todayText.write(to: self.filePath(for: today), atomically: true, encoding: .utf8)
-                    UserDefaults.standard.set(todayKey, forKey: trackerKey)
-                    FirebaseDB.write(notebook: "Daily", dateKey: todayKey, content: todayText)
-                    FirebaseDB.setFlag("carryDone/\(todayKey)")
-
-                    if Self.calendar.isDate(self.currentDate, inSameDayAs: today),
-                       self.saveTask == nil,
-                       Date().timeIntervalSince(self.lastEditTime) >= 2.0 {
-                        self.text = todayText
-                        self.lastSavedText = todayText
-                    }
-                }
+    private func carry(into today: String, done: Set<String>) {
+        let stop = { [weak self] (finished: Bool) in
+            guard let self else { return }
+            self.carrying = false
+            guard finished else { return }  // Retried on the next tick.
+            self.carriedKey = today
+            FirebaseDB.send("PUT", ["carryDone", today], body: true)
+            self.doc.sync()
+        }
+        guard let day = Self.fileFormatter.date(from: today),
+              let first = Self.calendar.date(byAdding: .day, value: -30, to: day) else { stop(false); return }
+        let from = Self.fileFormatter.string(from: first)
+        let range = "?orderBy=%22%24key%22&startAt=%22\(from)%22&endAt=%22\(today)%22"
+        FirebaseDB.send("GET", ["notebooks", "Daily"], query: range) { r in
+            guard r.ok else { stop(false); return }
+            let all = (r.json as? [String: [String: Any]]) ?? [:]
+            // Go back to the last day that itself received a carry-over. Days in
+            // between (nobody opened GSD) may only hold planned tasks.
+            var days: [String] = []
+            for key in all.keys.sorted(by: >) where key < today {
+                guard let text = all[key]?["content"] as? String, SyncCore.hasTasks(text) else { continue }
+                days.append(text)
+                if done.contains(key) { break }
             }
-        }
-    }
-
-    /// Walk back day by day (up to 10) fetching each date from Firebase,
-    /// returning the first one that contains actual tasks. completion's second
-    /// argument is false when a network error interrupted the walk — in that
-    /// case the caller must NOT conclude "no history" and should retry later.
-    private func fetchMostRecentRemoteDay(
-        before today: Date, back: Int,
-        completion: @escaping (String?, Bool) -> Void
-    ) {
-        guard back <= 10,
-              let d = Self.calendar.date(byAdding: .day, value: -back, to: today) else {
-            completion(nil, true)
-            return
-        }
-        let key = Self.fileFormatter.string(from: d)
-        FirebaseDB.fetch(notebook: "Daily", dateKey: key) { [weak self] remote, ok in
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                guard ok else { completion(nil, false); return }
-                if let remote = remote, _gsdHasTasks(remote) {
-                    completion(remote, true)
-                } else {
-                    self.fetchMostRecentRemoteDay(before: today, back: back + 1, completion: completion)
+            let tasks = SyncCore.unfinished(days: days)
+            guard !tasks.isEmpty else { stop(true); return }
+            FirebaseDB.send("GET", ["notebooks", "Daily", today, "content"]) { r in
+                guard r.ok, let etag = r.etag else { stop(false); return }
+                let current = (r.json as? String) ?? Self.template(for: "Daily")
+                let updated = SyncCore.addCarried(tasks, to: current)
+                guard updated != current else { stop(true); return }
+                FirebaseDB.send("PUT", ["notebooks", "Daily", today, "content"], body: updated, ifMatch: etag) {
+                    stop($0.ok)
                 }
             }
         }
@@ -1199,7 +856,7 @@ struct SearchResult: Identifiable {
 // MARK: - Main View
 
 struct NoteView: View {
-    @StateObject private var store = NoteStore()
+    @ObservedObject var store: NoteStore
     @ObservedObject private var popoverState = PopoverState.shared
     @State private var showingCalendar = false
     @State private var editingRaw = false
@@ -1362,22 +1019,19 @@ struct NoteView: View {
 
                 // Content area
                 if editingRaw {
-                    TextEditor(text: $store.text)
+                    TextEditor(text: Binding(get: { store.text }, set: { store.edited($0) }))
                         .font(.system(.body, design: .monospaced))
                         .scrollContentBackground(.hidden)
                         .padding(8)
-                        .onChange(of: store.text) { _ in
-                            store.scheduleSave()
-                        }
                 } else {
                     RichEditorView(store: store)
                 }
 
                 // Footer
                 HStack {
-                    Text("\(store.wordCount) words")
+                    Text(store.syncMessage.isEmpty ? "\(store.wordCount) words" : store.syncMessage)
                         .font(.system(size: 10))
-                        .foregroundColor(Color(nsColor: .tertiaryLabelColor))
+                        .foregroundColor(store.syncMessage.isEmpty ? Color(nsColor: .tertiaryLabelColor) : .orange)
                     Spacer()
                 }
                 .padding(.horizontal, 16)
@@ -1412,7 +1066,8 @@ struct NoteView: View {
     }
 
     private func formattedDate() -> String {
-        let cal = Calendar.current
+        let cal = NoteStore.calendar
+        let today = NoteStore.logicalToday()
         let date = store.currentDate
 
         // Weekly goals shows the week, not the day.
@@ -1427,10 +1082,11 @@ struct NoteView: View {
             return "Week of \(f.string(from: start))"
         }
 
-        if cal.isDateInToday(date) { return "Today" }
-        if cal.isDateInYesterday(date) { return "Yesterday" }
+        if cal.isDate(date, inSameDayAs: today) { return "Today" }
+        
 
-        let daysAgo = cal.dateComponents([.day], from: date, to: Date()).day ?? 999
+        let daysAgo = cal.dateComponents([.day], from: cal.startOfDay(for: date), to: cal.startOfDay(for: today)).day ?? 999
+        if daysAgo == 1 { return "Yesterday" }
         if daysAgo > 0 && daysAgo < 7 {
             let f = DateFormatter()
             f.dateFormat = "EEEE"
@@ -1754,24 +1410,16 @@ class MarkdownStyler: NSObject, NSTextStorageDelegate {
 /// Custom NSTextView with checkbox clicks, Cmd+B/I, and Enter continuation.
 class MarkdownNSTextView: NSTextView {
     var onCheckboxToggle: ((NSRange) -> Void)?
+    static weak var active: MarkdownNSTextView?
 
     // Is the cursor's line inside a "### " subsection?
     private func isInsideSubsection(lineLocation: Int) -> Bool {
         // Weekly goals: entire notebook is a flat checklist.
         if gsdCurrentNotebook == "Weekly goals" { return true }
-        let allLines = self.string.components(separatedBy: "\n")
-        var charSoFar = 0
-        var currentLineIdx = 0
-        for (i, l) in allLines.enumerated() {
-            if charSoFar + l.count >= lineLocation { currentLineIdx = i; break }
-            charSoFar += l.count + 1
+        let before = (self.string as NSString).substring(to: min(lineLocation, (self.string as NSString).length))
+        return before.components(separatedBy: "\n").contains {
+            $0.trimmingCharacters(in: .whitespaces).hasPrefix("##")
         }
-        if currentLineIdx == 0 { return false }
-        for i in stride(from: currentLineIdx - 1, through: 0, by: -1) {
-            let t = allLines[i].trimmingCharacters(in: .whitespaces)
-            if t.hasPrefix("##") { return true }
-        }
-        return false
     }
 
     // Auto-expand "- " to "- [ ] " when typed inside a subsection.
@@ -1926,7 +1574,7 @@ class MarkdownNSTextView: NSTextView {
             return
         }
 
-        let lineRange = ns.lineRange(for: NSRange(location: min(cursor, max(ns.length - 1, 0)), length: 0))
+        let lineRange = ns.lineRange(for: NSRange(location: cursor, length: 0))
         let line = ns.substring(with: lineRange).trimmingCharacters(in: .newlines)
         let trimmed = line.trimmingCharacters(in: .whitespaces)
 
@@ -1939,15 +1587,10 @@ class MarkdownNSTextView: NSTextView {
             let taskText = trimmed.count > 5
                 ? String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces) : ""
             if taskText.isEmpty {
-                let prefixRange = (line as NSString).range(of: trimmed)
-                if prefixRange.location != NSNotFound {
-                    let abs = NSRange(
-                        location: lineRange.location + prefixRange.location,
-                        length: prefixRange.length)
-                    if shouldChangeText(in: abs, replacementString: "") {
-                        replaceCharacters(in: abs, with: "")
-                        didChangeText()
-                    }
+                let whole = NSRange(location: lineRange.location, length: (line as NSString).length)
+                if shouldChangeText(in: whole, replacementString: "") {
+                    replaceCharacters(in: whole, with: "")
+                    didChangeText()
                 }
                 return
             }
@@ -1960,15 +1603,10 @@ class MarkdownNSTextView: NSTextView {
         if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
             let content = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
             if content.isEmpty {
-                let prefixRange = (line as NSString).range(of: trimmed)
-                if prefixRange.location != NSNotFound {
-                    let abs = NSRange(
-                        location: lineRange.location + prefixRange.location,
-                        length: prefixRange.length)
-                    if shouldChangeText(in: abs, replacementString: "") {
-                        replaceCharacters(in: abs, with: "")
-                        didChangeText()
-                    }
+                let whole = NSRange(location: lineRange.location, length: (line as NSString).length)
+                if shouldChangeText(in: whole, replacementString: "") {
+                    replaceCharacters(in: whole, with: "")
+                    didChangeText()
                 }
                 return
             }
@@ -1991,259 +1629,6 @@ class MarkdownNSTextView: NSTextView {
 
 /// Sorts contiguous blocks of checkbox lines: unchecked first, checked last.
 /// Preserves relative order within each group (stable partition).
-/// Converts markdown checkbox syntax to visual circles for display.
-///   `- [ ] task` → `○ task`    `- [x] task` → `● task`
-private func displayText(from storage: String) -> String {
-    storage.components(separatedBy: "\n").map { line in
-        if line.hasPrefix("- [x] ") || line.hasPrefix("- [X] ") {
-            return "● " + String(line.dropFirst(6))
-        } else if line.hasPrefix("- [ ] ") {
-            return "○ " + String(line.dropFirst(6))
-        }
-        return line
-    }.joined(separator: "\n")
-}
-
-/// Converts visual circles back to markdown checkbox syntax for storage.
-private func storageText(from display: String) -> String {
-    display.components(separatedBy: "\n").map { line in
-        if line.hasPrefix("● ") {
-            return "- [x] " + String(line.dropFirst(2))
-        } else if line.hasPrefix("○ ") {
-            return "- [ ] " + String(line.dropFirst(2))
-        }
-        return line
-    }.joined(separator: "\n")
-}
-
-// MARK: - Note merging (handles concurrent iCloud edits without losing data)
-
-private let _gsdSectionOrder = [
-    "Ayush/No Sleep", "Ayush/Best Effort",
-    "Rohit/No Sleep", "Rohit/Best Effort",
-    "Eleanora/No Sleep", "Eleanora/Best Effort",
-]
-
-// MARK: - Weekly goals notebook (## Ayush / ## Rohit, no sub-sections)
-
-private let _gsdWeeklySectionOrder = ["Ayush", "Rohit", "Eleanora"]
-
-private func _gsdParseWeeklySections(_ text: String) -> [String: [String]] {
-    var result: [String: [String]] = [:]
-    var key = ""
-    for line in text.components(separatedBy: "\n") {
-        let t = line.trimmingCharacters(in: .whitespaces)
-        if t == "## Ayush" { key = "Ayush"; result[key] = []; continue }
-        if t == "## Rohit" { key = "Rohit"; result[key] = []; continue }
-        if t == "## Eleanora" { key = "Eleanora"; result[key] = []; continue }
-        if t.hasPrefix("## ") { key = ""; continue }
-        if !key.isEmpty { result[key, default: []].append(line) }
-    }
-    return result
-}
-
-private func _gsdSerializeWeekly(_ sections: [String: [String]]) -> String {
-    var output = ""
-    for key in _gsdWeeklySectionOrder {
-        output += "## \(key)\n\n"
-        for line in sections[key] ?? [] { output += line + "\n" }
-        output += "\n"
-    }
-    return output
-}
-
-func mergeWeeklyNotes(_ mine: String, _ theirs: String) -> String {
-    let mineSecs = _gsdParseWeeklySections(mine)
-    let theirSecs = _gsdParseWeeklySections(theirs)
-    var output = ""
-    for key in _gsdWeeklySectionOrder {
-        output += "## \(key)\n\n"
-        var order: [String] = []
-        var checked: [String: Bool] = [:]
-        for line in (mineSecs[key] ?? []) + (theirSecs[key] ?? []) {
-            guard let tt = _gsdTaskText(line), !tt.isEmpty else { continue }
-            let normalized = tt.lowercased()
-            if checked[normalized] == nil {
-                order.append(tt)
-                checked[normalized] = _gsdIsChecked(line)
-            } else if _gsdIsChecked(line) {
-                checked[normalized] = true
-            }
-        }
-        for tt in order {
-            let isOn = checked[tt.lowercased()] ?? false
-            output += "- [\(isOn ? "x" : " ")] \(tt)\n"
-        }
-        output += "\n"
-    }
-    return output
-}
-
-/// Parse a Daily note into "Person/Section" -> list of task lines.
-/// ANY "## Name" header starts a new person — names are never hardcoded here.
-/// (An older build only knew fixed names; it read "## Eleanora" as "still
-/// Rohit", so her tasks overwrote his and her section vanished.)
-private func _gsdParseSections(_ text: String) -> [String: [String]] {
-    _gsdParseSectionsOrdered(text).sections
-}
-
-private func _gsdParseSectionsOrdered(_ text: String) -> (sections: [String: [String]], order: [String]) {
-    var result: [String: [String]] = [:]
-    var order: [String] = []
-    var person = ""
-    var key = ""
-    func open(_ k: String) {
-        // Never wipe a section we've already seen (duplicate headers append).
-        if result[k] == nil { result[k] = []; order.append(k) }
-        key = k
-    }
-    for line in text.components(separatedBy: "\n") {
-        let t = line.trimmingCharacters(in: .whitespaces)
-        if t.hasPrefix("#### ") {
-            key = ""
-            if t == "#### Weekly goal", !person.isEmpty { open(person + "/Weekly goal") }
-            continue
-        }
-        if t.hasPrefix("### ") {
-            key = ""
-            guard !person.isEmpty else { continue }
-            let sub = String(t.dropFirst(4)).trimmingCharacters(in: .whitespaces)
-            if sub == "No Sleep" || sub == "Best Effort" { open(person + "/" + sub) }
-            continue
-        }
-        if t.hasPrefix("## ") {
-            person = String(t.dropFirst(3)).trimmingCharacters(in: .whitespaces)
-            key = ""
-            continue
-        }
-        if !key.isEmpty { result[key, default: []].append(line) }
-    }
-    return (result, order)
-}
-
-/// Section keys to write, in display order: the standard people first, then
-/// anyone else found in the given notes (so an unknown person is preserved,
-/// never dropped or merged into someone else).
-private func _gsdKeyOrder(_ orders: [[String]]) -> [String] {
-    var out = _gsdSectionOrder
-    for order in orders {
-        for k in order where !out.contains(k) {
-            let person = k.components(separatedBy: "/")[0]
-            // Keep a person's sections together.
-            if let lastIdx = out.lastIndex(where: { $0.hasPrefix(person + "/") }) {
-                out.insert(k, at: lastIdx + 1)
-            } else {
-                out.append(k)
-            }
-        }
-    }
-    return out
-}
-
-/// Serialize section -> raw lines back into an Ayush/Rohit note.
-private func _gsdSerialize(_ sections: [String: [String]]) -> String {
-    var output = ""
-    var lastPerson = ""
-    let keys = _gsdKeyOrder([Array(sections.keys).sorted()])
-    for key in keys {
-        let parts = key.components(separatedBy: "/")
-        let person = parts[0], sub = parts[1]
-        if person != lastPerson { output += "## \(person)\n\n"; lastPerson = person }
-        let headerMark = sub == "Weekly goal" ? "#### " : "### "
-        output += "\(headerMark)\(sub)\n"
-        for line in sections[key] ?? [] { output += line + "\n" }
-        output += "\n"
-    }
-    return output
-}
-
-/// True when the note contains at least one real checkbox task — a bare
-/// template ("## Ayush / ### No Sleep / ...") does NOT count as content.
-func _gsdHasTasks(_ text: String) -> Bool {
-    text.components(separatedBy: "\n").contains { _gsdTaskText($0) != nil }
-}
-
-private func _gsdTaskText(_ line: String) -> String? {
-    let t = line.trimmingCharacters(in: .whitespaces)
-    if t.hasPrefix("- [ ] ") || t.hasPrefix("- [x] ") || t.hasPrefix("- [X] ") {
-        return String(t.dropFirst(6)).trimmingCharacters(in: .whitespaces)
-    }
-    return nil
-}
-
-private func _gsdIsChecked(_ line: String) -> Bool {
-    let t = line.trimmingCharacters(in: .whitespaces)
-    return t.hasPrefix("- [x] ") || t.hasPrefix("- [X] ")
-}
-
-/// Merge two versions of an Ayush/Rohit note. Union of all tasks per section —
-/// nothing is lost. A task checked in either version stays checked.
-func mergeNotes(_ mine: String, _ theirs: String) -> String {
-    let (mineSecs, mineOrder) = _gsdParseSectionsOrdered(mine)
-    let (theirSecs, theirOrder) = _gsdParseSectionsOrdered(theirs)
-    var output = ""
-    var lastPerson = ""
-    for key in _gsdKeyOrder([mineOrder, theirOrder]) {
-        let parts = key.components(separatedBy: "/")
-        let person = parts[0], sub = parts[1]
-        if person != lastPerson { output += "## \(person)\n\n"; lastPerson = person }
-        let headerMark = sub == "Weekly goal" ? "#### " : "### "
-        output += "\(headerMark)\(sub)\n"
-
-        // Weekly goal: free-text section, preserve all lines (mine first, then
-        // theirs lines not already in mine). No checkbox-only filtering.
-        if sub == "Weekly goal" {
-            let mineLines = mineSecs[key] ?? []
-            let theirsLines = theirSecs[key] ?? []
-            var seen = Set<String>()
-            for line in mineLines + theirsLines {
-                let key = line.trimmingCharacters(in: .whitespaces)
-                if key.isEmpty {
-                    output += "\n"
-                    continue
-                }
-                if !seen.contains(key) {
-                    seen.insert(key)
-                    output += line + "\n"
-                }
-            }
-            output += "\n"
-            continue
-        }
-
-        var order: [String] = []          // task texts, preserve mine-first order
-        var checked: [String: Bool] = [:] // lowercased text -> checked
-        for line in (mineSecs[key] ?? []) + (theirSecs[key] ?? []) {
-            guard let tt = _gsdTaskText(line), !tt.isEmpty else { continue }
-            let normalized = tt.lowercased()
-            if checked[normalized] == nil {
-                order.append(tt)
-                checked[normalized] = _gsdIsChecked(line)
-            } else if _gsdIsChecked(line) {
-                checked[normalized] = true
-            }
-        }
-        for tt in order {
-            let isOn = checked[tt.lowercased()] ?? false
-            output += "- [\(isOn ? "x" : " ")] \(tt)\n"
-        }
-        output += "\n"
-    }
-    return output
-}
-
-/// Set of "checked|text" signatures — used to decide whether two notes have
-/// the same task content (ignoring order).
-func gsdTaskSignatures(_ text: String) -> Set<String> {
-    var sigs: Set<String> = []
-    for line in text.components(separatedBy: "\n") {
-        if let tt = _gsdTaskText(line), !tt.isEmpty {
-            sigs.insert("\(_gsdIsChecked(line) ? "x" : " ")|\(tt.lowercased())")
-        }
-    }
-    return sigs
-}
-
 private func sortCheckboxBlocks(in text: String) -> String {
     var lines = text.components(separatedBy: "\n")
     var i = 0
@@ -2346,24 +1731,31 @@ struct MarkdownEditorView: NSViewRepresentable {
 
         scrollView.documentView = textView
         context.coordinator.textView = textView
+        context.coordinator.rendered = text
+        MarkdownNSTextView.active = textView
 
         return scrollView
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let textView = scrollView.documentView as? MarkdownNSTextView else { return }
+        context.coordinator.parent = self
         if textView.string != text {
-            context.coordinator.isSyncing = true
             let sel = textView.selectedRange()
+            let old = textView.string
+            context.coordinator.isSyncing = true
             textView.string = text
             context.coordinator.styler.applyMarkdown(to: textView.textStorage!)
-            let maxLoc = (textView.string as NSString).length
-            textView.setSelectedRange(
-                NSRange(
-                    location: min(sel.location, maxLoc),
-                    length: min(sel.length, maxLoc - min(sel.location, maxLoc))))
+            let start = SyncCore.moveCursor(sel.location, from: old, to: text)
+            let end = SyncCore.moveCursor(NSMaxRange(sel), from: old, to: text)
+            let maxLoc = (text as NSString).length
+            let loc = min(start, maxLoc)
+            textView.setSelectedRange(NSRange(location: loc, length: max(0, min(end, maxLoc) - loc)))
+            // Old undo steps point at positions that no longer exist.
+            textView.undoManager?.removeAllActions()
             context.coordinator.isSyncing = false
         }
+        context.coordinator.rendered = text
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -2373,6 +1765,18 @@ struct MarkdownEditorView: NSViewRepresentable {
         let styler = MarkdownStyler()
         weak var textView: MarkdownNSTextView?
         var isSyncing = false
+        /// The note text this view last displayed.
+        var rendered = ""
+
+        /// Hand an edit to the store. If someone else's change arrived but isn't
+        /// on screen yet, combine the two rather than undoing theirs.
+        private func publish(_ new: String) {
+            let latest = parent.text
+            let combined = latest == rendered
+                ? new : SyncCore.merge(base: rendered, local: new, remote: latest)
+            rendered = new
+            parent.text = combined
+        }
 
         init(_ parent: MarkdownEditorView) {
             self.parent = parent
@@ -2380,7 +1784,7 @@ struct MarkdownEditorView: NSViewRepresentable {
 
         func textDidChange(_ notification: Notification) {
             guard !isSyncing, let tv = notification.object as? NSTextView else { return }
-            parent.text = tv.string
+            publish(tv.string)
         }
 
         func toggleCheckbox(in textView: MarkdownNSTextView, lineRange: NSRange) {
@@ -2409,7 +1813,7 @@ struct MarkdownEditorView: NSViewRepresentable {
                 textView.replaceCharacters(in: fullRange, with: text)
                 textView.didChangeText()
             }
-            parent.text = textView.string
+            publish(textView.string)
             isSyncing = false
         }
     }
@@ -2424,10 +1828,7 @@ struct RichEditorView: View {
         MarkdownEditorView(
             text: Binding(
                 get: { store.text },
-                set: { newValue in
-                    store.text = newValue
-                    store.scheduleSave()
-                }
+                set: { store.edited($0) }
             ))
     }
 }
@@ -2483,7 +1884,7 @@ struct CalendarPickerView: View {
                     if let day = day {
                         let dc = calendar.dateComponents([.year, .month, .day], from: day)
                         let isSelected = calendar.isDate(day, inSameDayAs: store.currentDate)
-                        let isToday = calendar.isDateInToday(day)
+                        let isToday = calendar.isDate(day, inSameDayAs: NoteStore.logicalToday())
                         let hasNote = store.hasNote(for: dc)
 
                         Button(action: {
